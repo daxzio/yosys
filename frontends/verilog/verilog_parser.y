@@ -545,7 +545,7 @@
 %token TOK_x "'x'"
 %token TOK_z "'z'"
 
-%type <ast_t> range range_or_multirange non_opt_range non_opt_multirange
+%type <ast_t> range range_or_multirange non_opt_range non_opt_multirange module_port_unpacked
 %type <ast_t> wire_type expr basic_expr concat_list assignment_pattern_list rvalue lvalue lvalue_concat_list non_io_wire_type io_wire_type
 %type <string_t> opt_label opt_sva_label tok_prim_wrapper hierarchical_id hierarchical_type_id integral_number
 %type <string_t> type_name
@@ -787,7 +787,7 @@ module_arg:
 		extra->astbuf2->port_id = ++extra->port_counter;
 		extra->ast_stack.back()->children.push_back(std::move(extra->astbuf2));
 	} module_arg_opt_assignment |
-	attr wire_type range_or_multirange TOK_ID {
+	attr wire_type range_or_multirange TOK_ID module_port_unpacked {
 		auto node = std::move($2);
 		node->str = *$4;
 		SET_AST_NODE_LOC(node.get(), @4, @4);
@@ -795,6 +795,13 @@ module_arg:
 		auto range = checkRange(node.get(), std::move($3));
 		if (range != nullptr)
 			node->children.push_back(std::move(range));
+		if ($5 != nullptr) {
+			if (!mode->sv)
+				err_at_loc(@5, "Unpacked dimensions on ports are only supported when read_verilog is called with -sv.");
+			if (node->children.empty() && !node->is_custom_type)
+				addRange(node.get(), 0, 0, false);
+			rewriteAsMemoryNode(node.get(), std::move($5));
+		}
 		if (!node->is_input && !node->is_output)
 			err_at_loc(@4, "Module port `%s' is neither input nor output.", *$4);
 		if (node->is_reg && node->is_input && !node->is_output && !mode->sv)
@@ -1091,6 +1098,11 @@ range:
 range_or_multirange:
 	range { $$ = std::move($1); } |
 	non_opt_multirange { $$ = std::move($1); };
+
+module_port_unpacked:
+	non_opt_range { $$ = std::move($1); } |
+	non_opt_multirange { $$ = std::move($1); } |
+	%empty { $$ = nullptr; };
 
 module_body:
 	module_body module_body_stmt |
@@ -2148,8 +2160,8 @@ wire_name:
 		if (extra->astbuf2 != nullptr)
 			node->children.push_back(extra->astbuf2->clone());
 		if ($2 != nullptr) {
-			if (node->is_input || node->is_output)
-				err_at_loc(@2, "input/output/inout ports cannot have unpacked dimensions.");
+			if ((node->is_input || node->is_output) && !mode->sv)
+				err_at_loc(@2, "Unpacked dimensions on ports are only supported when read_verilog is called with -sv.");
 			if (!extra->astbuf2 && !node->is_custom_type) {
 				addRange(node.get(), 0, 0, false);
 			}

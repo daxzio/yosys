@@ -284,6 +284,72 @@ static bool is_unexpanded_array_ref(AstNode *node)
 	return node->children.empty();
 }
 
+// Replace a whole-array cell connection with one connection per element.
+// Formal names match the wires a port memory is split into.
+static AstNode *whole_array_memory(AstNode *node)
+{
+	if (node->type != AST_IDENTIFIER || !node->children.empty())
+		return nullptr;
+	AstNode *mem = node->id2ast;
+	if (mem == nullptr && current_scope.count(node->str))
+		mem = current_scope.at(node->str);
+	if (mem == nullptr || mem->type != AST_MEMORY)
+		return nullptr;
+	node->id2ast = mem;
+	return mem;
+}
+
+static bool expand_unpacked_port_connections(AstNode *cell)
+{
+	bool found = false;
+	for (auto &child : cell->children) {
+		if (child->type != AST_ARGUMENT || GetSize(child->children) != 1)
+			continue;
+		AstNode *mem = whole_array_memory(child->children[0].get());
+		if (mem == nullptr)
+			continue;
+		found = true;
+		if (GetSize(mem->children) < 2 || mem->children[1]->type != AST_RANGE)
+			return false;
+	}
+	if (!found)
+		return false;
+
+	std::vector<std::unique_ptr<AstNode>> expanded;
+	bool expanded_any = false;
+	for (auto &child : cell->children) {
+		AstNode *mem = nullptr;
+		if (child->type == AST_ARGUMENT && GetSize(child->children) == 1)
+			mem = whole_array_memory(child->children[0].get());
+		if (mem == nullptr) {
+			expanded.push_back(std::move(child));
+			continue;
+		}
+		if (child->str.empty())
+			cell->input_error("Positional connection of unpacked array %s is not supported.\n", child->children[0]->str);
+		int mem_width, mem_size, addr_bits;
+		mem->meminfo(mem_width, mem_size, addr_bits);
+		for (int i = 0; i < mem_size; i++) {
+			auto arg = std::make_unique<AstNode>(child->location, AST_ARGUMENT);
+			arg->str = stringf("%s[%d]", child->str, i);
+			auto id = std::make_unique<AstNode>(child->children[0]->location, AST_IDENTIFIER);
+			id->str = child->children[0]->str;
+			id->id2ast = mem;
+			id->was_checked = true;
+			id->basic_prep = true;
+			id->integer = mem->unpacked_dimensions ? mem->unpacked_dimensions : 1;
+			id->children.push_back(std::make_unique<AstNode>(id->location, AST_RANGE,
+					AstNode::mkconst_int(id->location, i, false)));
+			arg->children.push_back(std::move(id));
+			expanded.push_back(std::move(arg));
+		}
+		expanded_any = true;
+	}
+	if (expanded_any)
+		cell->children = std::move(expanded);
+	return expanded_any;
+}
+
 // Check if two memories have compatible unpacked dimensions for array assignment
 static bool arrays_have_compatible_dims(AstNode *mem_a, AstNode *mem_b)
 {
@@ -1174,13 +1240,26 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				if (node->children[0]->range_swapped)
 					std::swap(data_range_left, data_range_right);
 
+				bool is_port = node->is_input || node->is_output;
+				if (is_port && mem_size > 1) {
+					for (auto &child : children)
+						if (child->port_id > node->port_id)
+							child->port_id += mem_size - 1;
+				}
+
 				auto loc = node->location;
 				for (int i = 0; i < mem_size; i++) {
 					auto reg = std::make_unique<AstNode>(loc, AST_WIRE, std::make_unique<AstNode>(loc, AST_RANGE,
 							mkconst_int(loc, data_range_left, true), mkconst_int(loc, data_range_right, true)));
 					reg->str = stringf("%s[%d]", node->str, i);
-					reg->is_reg = true;
+					reg->is_reg = is_port ? node->is_reg : true;
+					reg->is_logic = is_port && node->is_logic;
 					reg->is_signed = node->is_signed;
+					if (is_port) {
+						reg->is_input = node->is_input;
+						reg->is_output = node->is_output;
+						reg->port_id = node->port_id + i;
+					}
 					for (auto &it : node->attributes)
 						if (it.first != ID::mem2reg)
 							reg->set_attribute(it.first, it.second->clone());
@@ -1469,6 +1548,9 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 	}
 
 	if (type == AST_CELL) {
+		if (expand_unpacked_port_connections(this))
+			did_something = true;
+
 		bool lookup_suggested = false;
 
 		for (auto& child : children) {
@@ -5433,8 +5515,13 @@ void AstNode::mem2reg_as_needed_pass1(dict<AstNode*, pool<std::string>> &mem2reg
 	}
 
 	// also activate if requested, either by using mem2reg attribute or by declaring array as 'wire' instead of 'reg' or 'logic'
-	if (type == AST_MEMORY && (get_bool_attribute(ID::mem2reg) || (flags & AstNode::MEM2REG_FL_ALL) || !(is_reg || is_logic)))
+	// ports are memories until they are split into per-element wires, so they are always replaced
+	if (type == AST_MEMORY && (get_bool_attribute(ID::mem2reg) || (flags & AstNode::MEM2REG_FL_ALL) || !(is_reg || is_logic) || is_input || is_output))
 		mem2reg_candidates[this] |= AstNode::MEM2REG_FL_FORCED;
+
+	// A whole-array cell connection has to be split the same way as the formal port.
+	if (type == AST_ARGUMENT && GetSize(children) == 1 && is_unexpanded_array_ref(children[0].get()))
+		mem2reg_candidates[children[0]->id2ast] |= AstNode::MEM2REG_FL_FORCED;
 
 	if ((type == AST_MODULE || type == AST_INTERFACE) && get_bool_attribute(ID::mem2reg))
 		children_flags |= AstNode::MEM2REG_FL_ALL;
@@ -5526,6 +5613,50 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 
 	if (type == AST_FUNCTION || type == AST_TASK)
 		return false;
+
+	// Split a whole-array port connection into one connection per element.
+	// The formal name matches the per-element wires created for a port memory.
+	if (type == AST_CELL) {
+		bool found = false;
+		for (auto &child : children) {
+			if (child->type == AST_ARGUMENT && GetSize(child->children) == 1 &&
+					is_unexpanded_array_ref(child->children[0].get()) &&
+					mem2reg_set.count(child->children[0]->id2ast))
+				found = true;
+		}
+		if (found) {
+			std::vector<std::unique_ptr<AstNode>> expanded;
+			for (auto &child : children) {
+				if (!(child->type == AST_ARGUMENT && GetSize(child->children) == 1 &&
+						is_unexpanded_array_ref(child->children[0].get()) &&
+						mem2reg_set.count(child->children[0]->id2ast))) {
+					expanded.push_back(std::move(child));
+					continue;
+				}
+				if (child->str.empty())
+					input_error("Positional connection of unpacked array %s is not supported.\n", child->children[0]->str);
+				AstNode *mem = child->children[0]->id2ast;
+				int mem_width, mem_size, addr_bits;
+				mem->meminfo(mem_width, mem_size, addr_bits);
+				for (int i = 0; i < mem_size; i++) {
+					auto arg = std::make_unique<AstNode>(child->location, AST_ARGUMENT);
+					arg->str = stringf("%s[%d]", child->str, i);
+					auto id = std::make_unique<AstNode>(child->children[0]->location, AST_IDENTIFIER);
+					id->str = child->children[0]->str;
+					id->id2ast = mem;
+					id->was_checked = true;
+					id->basic_prep = true;
+					id->integer = mem->unpacked_dimensions ? mem->unpacked_dimensions : 1;
+					id->children.push_back(std::make_unique<AstNode>(id->location, AST_RANGE,
+							mkconst_int(id->location, i, false)));
+					arg->children.push_back(std::move(id));
+					expanded.push_back(std::move(arg));
+				}
+			}
+			children = std::move(expanded);
+			did_something = true;
+		}
+	}
 
 	if (type == AST_TYPEDEF)
 		return false;
